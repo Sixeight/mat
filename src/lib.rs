@@ -22,9 +22,11 @@ pub use table::{ImagePlacement, Table, TableCell, TableLayout};
 pub mod syntax;
 pub mod terminal;
 pub mod terminal_image;
+pub mod theme;
 
 pub use layout::wrap_line;
 pub use render::*;
+pub use theme::{Palette, ThemeMode};
 
 fn hash_str(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};

@@ -8,14 +8,11 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use mat::{
-    ContentBlock, RenderOptions, Renderer,
+    ContentBlock, Palette, RenderOptions, Renderer, ThemeMode,
     terminal::{sanitize_text, write_line},
     terminal_image::{TerminalImageOptions, TerminalImageProtocol, write_image},
 };
-use ratatui::{
-    style::{Color, Style},
-    text::Line,
-};
+use ratatui::{style::Style, text::Line};
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Render Markdown and images in the terminal")]
@@ -31,6 +28,10 @@ struct Args {
     /// Use ANSI text colors; auto respects NO_COLOR and redirected output.
     #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
     color: ColorMode,
+
+    /// Color palette theme; auto detects terminal background or respects MAT_THEME / COLORFGBG.
+    #[arg(long, value_enum)]
+    theme: Option<ThemeArg>,
 
     /// Show images on terminals, or always use their text descriptions.
     #[arg(long, value_enum, default_value_t = ImageMode::Auto)]
@@ -63,6 +64,39 @@ impl ColorMode {
             Self::Always => true,
             Self::Never => false,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ThemeArg {
+    Auto,
+    Dark,
+    Light,
+}
+
+impl ThemeArg {
+    fn parse_env(value: Option<&str>) -> Option<Self> {
+        match value?.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            _ => None,
+        }
+    }
+}
+
+fn resolve_theme_mode(
+    arg: Option<ThemeArg>,
+    env_value: Option<&str>,
+    colorfgbg: Option<&str>,
+    probe: impl FnOnce() -> Option<ThemeMode>,
+) -> ThemeMode {
+    match arg.or_else(|| ThemeArg::parse_env(env_value)) {
+        Some(ThemeArg::Dark) => ThemeMode::Dark,
+        Some(ThemeArg::Light) => ThemeMode::Light,
+        Some(ThemeArg::Auto) | None => probe()
+            .or_else(|| mat::theme::detect_from_colorfgbg(colorfgbg))
+            .unwrap_or(ThemeMode::Dark),
     }
 }
 
@@ -100,15 +134,31 @@ fn run(args: Args) -> Result<()> {
     let width = output_width(args.width, tty);
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
     let color = args.color.enabled(tty, no_color);
+    let mat_theme_env = std::env::var("MAT_THEME").ok();
+    let colorfgbg_env = std::env::var("COLORFGBG").ok();
+    let theme_mode = resolve_theme_mode(
+        args.theme,
+        mat_theme_env.as_deref(),
+        colorfgbg_env.as_deref(),
+        || {
+            if color && tty {
+                mat::theme::detect_terminal_theme()
+            } else {
+                None
+            }
+        },
+    );
+    let palette = Palette::for_mode(theme_mode);
     let image_options = if args.images == ImageMode::Auto && tty {
         terminal_image_options(width)
     } else {
         None
     };
-    let theme = color.then(mat::syntax::default_theme);
+    let theme = color.then(|| mat::syntax::default_theme_for_mode(theme_mode));
     let syntax_set = color.then(mat::syntax::syntax_set);
     let options = RenderOptions {
         width: usize::from(width),
+        theme: theme_mode,
         syntax_ctx: syntax_set.zip(theme.as_ref()),
         ..RenderOptions::default()
     };
@@ -122,31 +172,35 @@ fn run(args: Args) -> Result<()> {
             ContentBlock::Text(line) => write_line(&mut output, &line, color)?,
             ContentBlock::Table(table) => {
                 let mut encoded_images = Vec::new();
-                let layout = table.layout(usize::from(width), |url, cell_width| {
-                    let mut options = image_options?;
-                    options.max_cells.0 = cell_width.min(u16::MAX as usize) as u16;
-                    let encoded = loader.load(url).and_then(|image| {
-                        let mut bytes = Vec::new();
-                        let (_, height) = write_image(&mut bytes, &image, options)?;
-                        Ok((bytes, height))
-                    });
-                    match encoded {
-                        Ok((bytes, height)) => {
-                            encoded_images.push(bytes);
-                            Some(usize::from(height))
-                        }
-                        Err(error) => {
-                            if args.verbose {
-                                image_diagnostics.push(format!(
-                                    "mat: image {}: {}",
-                                    sanitize_text(url),
-                                    sanitize_text(&format!("{error:#}"))
-                                ));
+                let layout = table.layout_with_border_fg(
+                    usize::from(width),
+                    palette.table_border_fg,
+                    |url, cell_width| {
+                        let mut options = image_options?;
+                        options.max_cells.0 = cell_width.min(u16::MAX as usize) as u16;
+                        let encoded = loader.load(url).and_then(|image| {
+                            let mut bytes = Vec::new();
+                            let (_, height) = write_image(&mut bytes, &image, options)?;
+                            Ok((bytes, height))
+                        });
+                        match encoded {
+                            Ok((bytes, height)) => {
+                                encoded_images.push(bytes);
+                                Some(usize::from(height))
                             }
-                            None
+                            Err(error) => {
+                                if args.verbose {
+                                    image_diagnostics.push(format!(
+                                        "mat: image {}: {}",
+                                        sanitize_text(url),
+                                        sanitize_text(&format!("{error:#}"))
+                                    ));
+                                }
+                                None
+                            }
                         }
-                    }
-                });
+                    },
+                );
                 for (row, line) in layout.lines.iter().enumerate() {
                     write_line(&mut output, line, color)?;
                     for (placement, encoded) in layout.images.iter().zip(&encoded_images) {
@@ -173,6 +227,7 @@ fn run(args: Args) -> Result<()> {
                                     media_label("image", &url, &alt),
                                     width,
                                     color,
+                                    palette.muted_fg,
                                 )?;
                                 if args.verbose {
                                     image_diagnostics.push(format!(
@@ -200,10 +255,22 @@ fn run(args: Args) -> Result<()> {
                     }));
                     continue;
                 }
-                write_fallback(&mut output, media_label("image", &url, &alt), width, color)?;
+                write_fallback(
+                    &mut output,
+                    media_label("image", &url, &alt),
+                    width,
+                    color,
+                    palette.muted_fg,
+                )?;
             }
             ContentBlock::Video { url, alt } => {
-                write_fallback(&mut output, media_label("video", &url, &alt), width, color)?;
+                write_fallback(
+                    &mut output,
+                    media_label("video", &url, &alt),
+                    width,
+                    color,
+                    palette.muted_fg,
+                )?;
             }
             ContentBlock::CodeSnippet {
                 url,
@@ -215,11 +282,20 @@ fn run(args: Args) -> Result<()> {
                     || start_line.to_string(),
                     |end| format!("{start_line}-{end}"),
                 );
-                write_fallback(&mut output, format!("{path}:{range} {url}"), width, color)?;
+                write_fallback(
+                    &mut output,
+                    format!("{path}:{range} {url}"),
+                    width,
+                    color,
+                    palette.muted_fg,
+                )?;
             }
             ContentBlock::Suggestion { lines } => {
                 for line in lines {
-                    let line = Line::styled(format!("+ {line}"), Style::default().fg(Color::Green));
+                    let line = Line::styled(
+                        format!("+ {line}"),
+                        Style::default().fg(palette.suggestion_fg),
+                    );
                     for line in mat::wrap_line(line, usize::from(width)) {
                         write_line(&mut output, &line, color)?;
                     }
@@ -235,7 +311,13 @@ fn run(args: Args) -> Result<()> {
         match rendered {
             Ok(encoded) => output.write_all(&encoded)?,
             Err(error) => {
-                write_fallback(&mut output, media_label("image", &url, &alt), width, color)?;
+                write_fallback(
+                    &mut output,
+                    media_label("image", &url, &alt),
+                    width,
+                    color,
+                    palette.muted_fg,
+                )?;
                 if args.verbose {
                     image_diagnostics.push(format!(
                         "mat: image {}: {}",
@@ -359,8 +441,9 @@ fn write_fallback(
     text: String,
     width: u16,
     color: bool,
+    fg: ratatui::style::Color,
 ) -> io::Result<()> {
-    let line = Line::styled(text, Style::default().fg(Color::DarkGray));
+    let line = Line::styled(text, Style::default().fg(fg));
     for line in mat::wrap_line(line, usize::from(width)) {
         write_line(output, &line, color)?;
     }
@@ -462,5 +545,33 @@ mod tests {
             Some(TerminalImageProtocol::Halfblocks)
         );
         assert_eq!(image_protocol("dumb", "", true, true), None);
+    }
+
+    #[test]
+    fn theme_resolution_prefers_cli_over_env_over_probe_over_colorfgbg() {
+        assert_eq!(
+            resolve_theme_mode(Some(ThemeArg::Light), Some("dark"), Some("15;0"), || {
+                Some(ThemeMode::Dark)
+            }),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_theme_mode(Some(ThemeArg::Auto), Some("dark"), Some("15;0"), || {
+                Some(ThemeMode::Light)
+            }),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_theme_mode(None, Some("light"), Some("15;0"), || Some(ThemeMode::Dark)),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_theme_mode(None, None, Some("0;15"), || None),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_theme_mode(None, None, None, || None),
+            ThemeMode::Dark
+        );
     }
 }

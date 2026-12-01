@@ -12,8 +12,9 @@ use syntect::parsing::{SyntaxReference, SyntaxSet};
 use std::collections::VecDeque;
 use std::ops::{Range, RangeInclusive};
 
-use super::syntax::highlight_content_inner;
+use super::syntax::highlight_content_for_mode;
 use super::wrap_line;
+use crate::{Palette, ThemeMode};
 
 pub const IMAGE_HEIGHT: u16 = 20;
 pub const VIDEO_HEIGHT: u16 = 4;
@@ -207,11 +208,6 @@ pub const TASK_UNCHECKED_FG: Color = Color::Rgb(110, 118, 129);
 pub const HR_FG: Color = Color::Rgb(61, 68, 77);
 pub const TABLE_BORDER_FG: Color = Color::Rgb(61, 68, 77);
 pub const MARKDOWN_WRAP_WIDTH: usize = 160;
-const ALERT_NOTE_FG: Color = Color::Rgb(31, 111, 235);
-const ALERT_TIP_FG: Color = Color::Rgb(26, 127, 55);
-const ALERT_IMPORTANT_FG: Color = Color::Rgb(130, 80, 223);
-const ALERT_WARNING_FG: Color = Color::Rgb(191, 135, 0);
-const ALERT_CAUTION_FG: Color = Color::Rgb(218, 54, 51);
 
 fn style_with_bg(mut style: Style, bg: Option<Color>) -> Style {
     if let Some(b) = bg {
@@ -240,10 +236,11 @@ fn push_list_marker(
     spans: &mut Vec<Span<'static>>,
     depth: usize,
     ordered: Option<&mut u64>,
+    palette: &Palette,
     bg: Option<Color>,
 ) {
     let indent = "  ".repeat(depth.clamp(1, 6));
-    let style = style_with_bg(Style::default().fg(LIST_MARKER_FG), bg);
+    let style = style_with_bg(Style::default().fg(palette.list_marker_fg), bg);
     if let Some(counter) = ordered {
         spans.push(Span::styled(format!("{indent}{counter}. "), style));
         *counter += 1;
@@ -255,11 +252,16 @@ fn push_list_marker(
     }
 }
 
-fn push_task_marker(spans: &mut Vec<Span<'static>>, checked: bool, bg: Option<Color>) {
+fn push_task_marker(
+    spans: &mut Vec<Span<'static>>,
+    checked: bool,
+    palette: &Palette,
+    bg: Option<Color>,
+) {
     let (marker, fg) = if checked {
-        ("☑ ", TASK_CHECKED_FG)
+        ("☑ ", palette.task_checked_fg)
     } else {
-        ("☐ ", TASK_UNCHECKED_FG)
+        ("☐ ", palette.task_unchecked_fg)
     };
     spans.push(Span::styled(
         marker.to_string(),
@@ -284,19 +286,20 @@ fn code_fence_lang<'a>(kind: &'a CodeBlockKind<'_>) -> Option<&'a str> {
     }
 }
 
-fn code_lang_label_spans(lang: &str) -> Vec<Span<'static>> {
-    let border = Style::default().fg(CODE_BLOCK_BORDER_FG).bg(CODE_BLOCK_BG);
-    let label = Style::default().fg(CODE_BLOCK_LANG_FG).bg(CODE_BLOCK_BG);
+fn code_lang_label_spans(lang: &str, palette: &Palette, bg: Option<Color>) -> Vec<Span<'static>> {
+    let code_bg = palette.code_block_bg.or(bg);
+    let border = style_with_bg(Style::default().fg(palette.code_block_border_fg), code_bg);
+    let label = style_with_bg(Style::default().fg(palette.code_block_lang_fg), code_bg);
     vec![
         Span::styled("▎ ", border),
         Span::styled(lang.to_string(), label),
     ]
 }
 
-fn hr_line(bg: Option<Color>) -> Line<'static> {
+fn hr_line(palette: &Palette, bg: Option<Color>) -> Line<'static> {
     Line::from(Span::styled(
         "─".repeat(32),
-        style_with_bg(Style::default().fg(HR_FG), bg),
+        style_with_bg(Style::default().fg(palette.hr_fg), bg),
     ))
 }
 
@@ -306,16 +309,6 @@ pub fn md_options() -> Options {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_GFM
-}
-
-fn alert_color(kind: &BlockQuoteKind) -> Color {
-    match kind {
-        BlockQuoteKind::Note => ALERT_NOTE_FG,
-        BlockQuoteKind::Tip => ALERT_TIP_FG,
-        BlockQuoteKind::Important => ALERT_IMPORTANT_FG,
-        BlockQuoteKind::Warning => ALERT_WARNING_FG,
-        BlockQuoteKind::Caution => ALERT_CAUTION_FG,
-    }
 }
 
 fn alert_label(kind: &BlockQuoteKind) -> &'static str {
@@ -350,6 +343,8 @@ pub struct RenderOptions<'a> {
     pub width: usize,
     pub base_fg: Color,
     pub bg: Option<Color>,
+    pub theme: ThemeMode,
+    pub palette: Option<Palette>,
     pub syntax_ctx: Option<(&'a SyntaxSet, &'a Theme)>,
     pub repo_base_url: Option<&'a str>,
     /// Source line ranges emphasized by `render_lines` and `layout_lines`.
@@ -357,12 +352,28 @@ pub struct RenderOptions<'a> {
     pub highlight_style: Style,
 }
 
+impl RenderOptions<'_> {
+    pub fn for_theme(theme: ThemeMode) -> Self {
+        Self {
+            theme,
+            ..Self::default()
+        }
+    }
+
+    pub fn effective_palette(&self) -> Palette {
+        self.palette
+            .unwrap_or_else(|| Palette::for_mode(self.theme))
+    }
+}
+
 impl Default for RenderOptions<'_> {
     fn default() -> Self {
         Self {
             width: MARKDOWN_WRAP_WIDTH,
-            base_fg: Color::Rgb(200, 205, 220),
+            base_fg: Color::Reset,
             bg: None,
+            theme: ThemeMode::Dark,
+            palette: None,
             syntax_ctx: None,
             repo_base_url: None,
             highlighted_lines: &[],
@@ -776,24 +787,7 @@ fn emoji_for_shortcode(shortcode: &str) -> Option<&'static str> {
 }
 
 pub fn heading_style(level: HeadingLevel, bg: Option<Color>) -> Style {
-    let style = match level {
-        HeadingLevel::H1 => Style::default()
-            .fg(Color::Rgb(255, 255, 255))
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-        HeadingLevel::H2 => Style::default()
-            .fg(Color::Rgb(230, 237, 243))
-            .add_modifier(Modifier::BOLD),
-        HeadingLevel::H3 => Style::default()
-            .fg(Color::Rgb(201, 209, 217))
-            .add_modifier(Modifier::BOLD),
-        HeadingLevel::H4 => Style::default()
-            .fg(Color::Rgb(139, 148, 158))
-            .add_modifier(Modifier::BOLD),
-        _ => Style::default()
-            .fg(Color::Rgb(110, 118, 129))
-            .add_modifier(Modifier::BOLD),
-    };
-    style_with_bg(style, bg)
+    Palette::dark().heading_style(level, bg)
 }
 
 fn cell_display_width(spans: &[Span<'static>]) -> usize {
@@ -801,8 +795,10 @@ fn cell_display_width(spans: &[Span<'static>]) -> usize {
 }
 
 pub fn is_rendered_table_line(line: &Line<'_>) -> bool {
+    let dark = Palette::dark().table_border_fg;
+    let light = Palette::light().table_border_fg;
     line.spans.first().is_some_and(|span| {
-        span.style.fg == Some(TABLE_BORDER_FG)
+        matches!(span.style.fg, Some(fg) if fg == dark || fg == light)
             && span
                 .content
                 .chars()
@@ -831,6 +827,7 @@ fn render_table_to_lines(
     header_cells: &[Vec<Span<'static>>],
     data_rows: &[Vec<Vec<Span<'static>>>],
     base: Style,
+    palette: &Palette,
     bg: Option<Color>,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -869,7 +866,7 @@ fn render_table_to_lines(
     }
     fit_table_column_widths(&mut col_widths, &min_widths, width);
 
-    let sep_style = style_with_bg(Style::default().fg(TABLE_BORDER_FG), bg);
+    let sep_style = style_with_bg(Style::default().fg(palette.table_border_fg), bg);
 
     let build_row = |cells: &[Vec<Span<'static>>], is_header: bool| -> Vec<Line<'static>> {
         let pad_style = if is_header {
@@ -997,11 +994,15 @@ fn markdown_to_lines_inner(
     let RenderOptions {
         base_fg,
         bg,
+        theme: theme_mode,
         syntax_ctx,
         highlighted_lines,
         highlight_style,
         ..
     } = *options;
+    let palette = options.effective_palette();
+    let code_bg = palette.code_block_bg.or(bg);
+    let inline_code_bg = palette.inline_code_bg.or(bg);
     let mut protected_lines: Vec<Range<usize>> = Vec::new();
     let mermaid_width = if wrap && options.width > 0 {
         options.width.saturating_sub(2).max(1)
@@ -1066,13 +1067,16 @@ fn markdown_to_lines_inner(
                 table_current_row.clear();
             }
             Event::End(TagEnd::Table) => {
+                let start = lines.len();
                 lines.extend(render_table_to_lines(
                     &table_header_cells,
                     &table_data_rows,
                     base,
+                    &palette,
                     bg,
                     options.width,
                 ));
+                protected_lines.push(start..lines.len());
             }
             Event::Start(Tag::TableHead) => {
                 table_current_row.clear();
@@ -1114,7 +1118,7 @@ fn markdown_to_lines_inner(
                 }
                 in_code_block = true;
                 if let Some(lang) = code_fence_lang(kind) {
-                    current_spans.extend(code_lang_label_spans(lang));
+                    current_spans.extend(code_lang_label_spans(lang, &palette, bg));
                     flush_line(&mut current_spans, &mut lines);
                 }
                 code_syntax = syntax_ctx.and_then(|(ss, _)| {
@@ -1132,9 +1136,12 @@ fn markdown_to_lines_inner(
                     match renderer.mermaid_to_ascii(&mermaid_buf, mermaid_width) {
                         Ok(aa) => {
                             let start = lines.len();
-                            let border_style =
-                                Style::default().fg(CODE_BLOCK_BORDER_FG).bg(CODE_BLOCK_BG);
-                            let text_style = Style::default().fg(CODE_BLOCK_FG).bg(CODE_BLOCK_BG);
+                            let border_style = style_with_bg(
+                                Style::default().fg(palette.code_block_border_fg),
+                                code_bg,
+                            );
+                            let text_style =
+                                style_with_bg(Style::default().fg(palette.code_block_fg), code_bg);
                             for aa_line in aa.lines() {
                                 current_spans.push(Span::styled("▎ ", border_style));
                                 current_spans.push(Span::styled(aa_line.to_string(), text_style));
@@ -1143,7 +1150,7 @@ fn markdown_to_lines_inner(
                             protected_lines.push(start..lines.len());
                         }
                         Err(error) => {
-                            let style = Style::default().fg(Color::Rgb(114, 113, 105));
+                            let style = style_with_bg(Style::default().fg(palette.muted_fg), bg);
                             lines.push(mermaid_unavailable_line(&error, style));
                         }
                     }
@@ -1160,9 +1167,10 @@ fn markdown_to_lines_inner(
                 in_blockquote = true;
                 alert_kind = kind;
                 if let Some(ref ak) = alert_kind {
-                    let fg = alert_color(ak);
-                    let border_style = Style::default().fg(fg);
-                    let label_style = Style::default().fg(fg).add_modifier(Modifier::BOLD);
+                    let fg = palette.alert_color(ak);
+                    let border_style = style_with_bg(Style::default().fg(fg), bg);
+                    let label_style =
+                        style_with_bg(Style::default().fg(fg).add_modifier(Modifier::BOLD), bg);
                     current_spans.push(Span::styled("▎ ", border_style));
                     current_spans.push(Span::styled(
                         format!("{} {}", alert_icon(ak), alert_label(ak)),
@@ -1194,20 +1202,20 @@ fn markdown_to_lines_inner(
                 if in_blockquote {
                     let bq_fg = alert_kind
                         .as_ref()
-                        .map_or(BLOCKQUOTE_BORDER_FG, alert_color);
+                        .map_or(palette.blockquote_border_fg, |ak| palette.alert_color(ak));
                     current_spans.push(Span::styled(
                         "▎ ",
                         style_with_bg(Style::default().fg(bq_fg), bg),
                     ));
                 }
                 let ordered = ordered_list_stack.last_mut().and_then(|c| c.as_mut());
-                push_list_marker(&mut current_spans, list_depth, ordered, bg);
+                push_list_marker(&mut current_spans, list_depth, ordered, &palette, bg);
             }
             Event::End(TagEnd::Item) if !current_spans.is_empty() => {
                 flush_line(&mut current_spans, &mut lines);
             }
             Event::TaskListMarker(checked) => {
-                push_task_marker(&mut current_spans, checked, bg);
+                push_task_marker(&mut current_spans, checked, &palette, bg);
             }
             Event::Start(Tag::Paragraph) => {
                 if list_depth == 0 {
@@ -1216,7 +1224,7 @@ fn markdown_to_lines_inner(
                 if in_blockquote && current_spans.is_empty() {
                     let bq_fg = alert_kind
                         .as_ref()
-                        .map_or(BLOCKQUOTE_BORDER_FG, alert_color);
+                        .map_or(palette.blockquote_border_fg, |ak| palette.alert_color(ak));
                     current_spans.push(Span::styled(
                         "▎ ",
                         style_with_bg(Style::default().fg(bq_fg), bg),
@@ -1227,7 +1235,8 @@ fn markdown_to_lines_inner(
                 flush_line(&mut current_spans, &mut lines);
             }
             Event::Code(code) => {
-                let style = Style::default().fg(INLINE_CODE_FG).bg(INLINE_CODE_BG);
+                let style =
+                    style_with_bg(Style::default().fg(palette.inline_code_fg), inline_code_bg);
                 current_spans.push(Span::styled(format!(" {code} "), style));
             }
             Event::Text(t) => {
@@ -1235,20 +1244,18 @@ fn markdown_to_lines_inner(
                     mermaid_buf.push_str(t.as_ref());
                 } else if in_code_block {
                     for code_line in t.as_ref().lines() {
-                        let border_style =
-                            Style::default().fg(CODE_BLOCK_BORDER_FG).bg(CODE_BLOCK_BG);
+                        let border_style = style_with_bg(
+                            Style::default().fg(palette.code_block_border_fg),
+                            code_bg,
+                        );
                         current_spans.push(Span::styled("▎ ", border_style));
                         if let (Some(syn), Some((ss, theme))) = (code_syntax, syntax_ctx) {
-                            current_spans.extend(highlight_content_inner(
-                                code_line,
-                                syn,
-                                ss,
-                                theme,
-                                Some(CODE_BLOCK_BG),
-                                false,
+                            current_spans.extend(highlight_content_for_mode(
+                                code_line, syn, ss, theme, code_bg, false, theme_mode,
                             ));
                         } else {
-                            let style = Style::default().fg(CODE_BLOCK_FG).bg(CODE_BLOCK_BG);
+                            let style =
+                                style_with_bg(Style::default().fg(palette.code_block_fg), code_bg);
                             current_spans.push(Span::styled(code_line.to_string(), style));
                         }
                         flush_line(&mut current_spans, &mut lines);
@@ -1258,13 +1265,14 @@ fn markdown_to_lines_inner(
                     if in_link {
                         let style = style_with_bg(
                             Style::default()
-                                .fg(LINK_FG)
+                                .fg(palette.link_fg)
                                 .add_modifier(Modifier::UNDERLINED),
                             bg,
                         );
                         current_spans.push(Span::styled(resolved.to_string(), style));
                     } else if in_blockquote {
-                        let mut style = style_with_bg(Style::default().fg(BLOCKQUOTE_FG), bg);
+                        let mut style =
+                            style_with_bg(Style::default().fg(palette.blockquote_fg), bg);
                         if bold {
                             style = style.add_modifier(Modifier::BOLD);
                         }
@@ -1274,7 +1282,7 @@ fn markdown_to_lines_inner(
                         current_spans.push(Span::styled(resolved.to_string(), style));
                     } else {
                         let mut style = if let Some(level) = heading_level {
-                            heading_style(level, bg)
+                            palette.heading_style(level, bg)
                         } else {
                             base
                         };
@@ -1289,7 +1297,7 @@ fn markdown_to_lines_inner(
                         }
                         let link_style = style_with_bg(
                             Style::default()
-                                .fg(LINK_FG)
+                                .fg(palette.link_fg)
                                 .add_modifier(Modifier::UNDERLINED),
                             bg,
                         );
@@ -1308,7 +1316,7 @@ fn markdown_to_lines_inner(
                 if in_blockquote {
                     let bq_fg = alert_kind
                         .as_ref()
-                        .map_or(BLOCKQUOTE_BORDER_FG, alert_color);
+                        .map_or(palette.blockquote_border_fg, |ak| palette.alert_color(ak));
                     current_spans.push(Span::styled(
                         "▎ ",
                         style_with_bg(Style::default().fg(bq_fg), bg),
@@ -1318,7 +1326,7 @@ fn markdown_to_lines_inner(
             Event::FootnoteReference(name) => {
                 let style = style_with_bg(
                     Style::default()
-                        .fg(LINK_FG)
+                        .fg(palette.link_fg)
                         .add_modifier(Modifier::UNDERLINED),
                     bg,
                 );
@@ -1326,7 +1334,7 @@ fn markdown_to_lines_inner(
             }
             Event::Start(Tag::FootnoteDefinition(name)) => {
                 add_block_separator(&mut lines, base);
-                let style = style_with_bg(Style::default().fg(LINK_FG), bg);
+                let style = style_with_bg(Style::default().fg(palette.link_fg), bg);
                 current_spans.push(Span::styled(format!("[{name}]: "), style));
             }
             Event::End(TagEnd::FootnoteDefinition) => {
@@ -1342,25 +1350,28 @@ fn markdown_to_lines_inner(
                 }
                 for block in html_blocks {
                     if let ContentBlock::Table(table) = block {
+                        let start = lines.len();
                         lines.extend(
                             table
-                                .layout(
+                                .layout_with_border_fg(
                                     if options.width == 0 {
                                         MARKDOWN_WRAP_WIDTH
                                     } else {
                                         options.width
                                     },
+                                    palette.table_border_fg,
                                     |_, _| None,
                                 )
                                 .lines,
                         );
+                        protected_lines.push(start..lines.len());
                     }
                 }
                 html_buffer.clear();
             }
             Event::Rule => {
                 flush_line(&mut current_spans, &mut lines);
-                lines.push(hr_line(bg));
+                lines.push(hr_line(&palette, bg));
             }
             _ => {}
         }
@@ -1410,9 +1421,11 @@ fn highlight_code_lines(
     syntax: &SyntaxReference,
     syntax_set: &SyntaxSet,
     theme: &Theme,
+    code_bg: Option<Color>,
+    theme_mode: ThemeMode,
 ) -> Vec<Vec<Span<'static>>> {
     let highlight = |line: &&str| {
-        highlight_content_inner(line, syntax, syntax_set, theme, Some(CODE_BLOCK_BG), false)
+        highlight_content_for_mode(line, syntax, syntax_set, theme, code_bg, false, theme_mode)
     };
     let workers = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
     if lines.len() < 512 || workers == 1 {
@@ -1443,9 +1456,13 @@ fn markdown_to_content_blocks(
     let RenderOptions {
         base_fg,
         bg,
+        theme: theme_mode,
         syntax_ctx,
         ..
     } = *options;
+    let palette = options.effective_palette();
+    let code_bg = palette.code_block_bg.or(bg);
+    let inline_code_bg = palette.inline_code_bg.or(bg);
     let mut protected_blocks: Vec<Range<usize>> = Vec::new();
     let mermaid_width = if wrap && options.width > 0 {
         options.width.saturating_sub(2).max(1)
@@ -1571,15 +1588,18 @@ fn markdown_to_content_blocks(
                         rows: std::mem::take(&mut table_rows),
                     }));
                 } else {
+                    let start = blocks.len();
                     for line in render_table_to_lines(
                         &table_header_cells,
                         &table_data_rows,
                         base,
+                        &palette,
                         bg,
                         options.width,
                     ) {
                         blocks.push(ContentBlock::Text(line));
                     }
+                    protected_blocks.push(start..blocks.len());
                 }
             }
             Event::Start(Tag::TableHead) => {
@@ -1639,7 +1659,7 @@ fn markdown_to_content_blocks(
                 }
                 in_code_block = true;
                 if !in_suggestion && let Some(lang) = code_fence_lang(kind) {
-                    current_spans.extend(code_lang_label_spans(lang));
+                    current_spans.extend(code_lang_label_spans(lang, &palette, bg));
                     flush_line(&mut current_spans, &mut blocks);
                 }
                 code_syntax = syntax_ctx.and_then(|(ss, _)| {
@@ -1666,12 +1686,15 @@ fn markdown_to_content_blocks(
                 if let (Some(syntax), Some((ss, theme))) = (code_syntax, syntax_ctx)
                     && !in_mermaid
                 {
-                    let border_style = Style::default().fg(CODE_BLOCK_BORDER_FG).bg(CODE_BLOCK_BG);
+                    let border_style =
+                        style_with_bg(Style::default().fg(palette.code_block_border_fg), code_bg);
                     let lines = code_lines
                         .iter()
                         .flat_map(|text| text.lines())
                         .collect::<Vec<_>>();
-                    for spans in highlight_code_lines(&lines, syntax, ss, theme) {
+                    for spans in
+                        highlight_code_lines(&lines, syntax, ss, theme, code_bg, theme_mode)
+                    {
                         current_spans.push(Span::styled("▎ ", border_style));
                         current_spans.extend(spans);
                         flush_line(&mut current_spans, &mut blocks);
@@ -1681,9 +1704,12 @@ fn markdown_to_content_blocks(
                     match renderer.mermaid_to_ascii(&mermaid_buf, mermaid_width) {
                         Ok(aa) => {
                             let start = blocks.len();
-                            let border_style =
-                                Style::default().fg(CODE_BLOCK_BORDER_FG).bg(CODE_BLOCK_BG);
-                            let text_style = Style::default().fg(CODE_BLOCK_FG).bg(CODE_BLOCK_BG);
+                            let border_style = style_with_bg(
+                                Style::default().fg(palette.code_block_border_fg),
+                                code_bg,
+                            );
+                            let text_style =
+                                style_with_bg(Style::default().fg(palette.code_block_fg), code_bg);
                             for aa_line in aa.lines() {
                                 current_spans.push(Span::styled("▎ ", border_style));
                                 current_spans.push(Span::styled(aa_line.to_string(), text_style));
@@ -1692,7 +1718,7 @@ fn markdown_to_content_blocks(
                             protected_blocks.push(start..blocks.len());
                         }
                         Err(error) => {
-                            let style = Style::default().fg(Color::Rgb(114, 113, 105));
+                            let style = style_with_bg(Style::default().fg(palette.muted_fg), bg);
                             blocks
                                 .push(ContentBlock::Text(mermaid_unavailable_line(&error, style)));
                         }
@@ -1743,9 +1769,10 @@ fn markdown_to_content_blocks(
                 in_blockquote = true;
                 alert_kind = kind;
                 if let Some(ref ak) = alert_kind {
-                    let fg = alert_color(ak);
-                    let border_style = Style::default().fg(fg);
-                    let label_style = Style::default().fg(fg).add_modifier(Modifier::BOLD);
+                    let fg = palette.alert_color(ak);
+                    let border_style = style_with_bg(Style::default().fg(fg), bg);
+                    let label_style =
+                        style_with_bg(Style::default().fg(fg).add_modifier(Modifier::BOLD), bg);
                     current_spans.push(Span::styled("▎ ", border_style));
                     current_spans.push(Span::styled(
                         format!("{} {}", alert_icon(ak), alert_label(ak)),
@@ -1775,20 +1802,20 @@ fn markdown_to_content_blocks(
                 if in_blockquote {
                     let bq_fg = alert_kind
                         .as_ref()
-                        .map_or(BLOCKQUOTE_BORDER_FG, alert_color);
+                        .map_or(palette.blockquote_border_fg, |ak| palette.alert_color(ak));
                     current_spans.push(Span::styled(
                         "▎ ",
                         style_with_bg(Style::default().fg(bq_fg), bg),
                     ));
                 }
                 let ordered = ordered_list_stack.last_mut().and_then(|c| c.as_mut());
-                push_list_marker(&mut current_spans, list_depth, ordered, bg);
+                push_list_marker(&mut current_spans, list_depth, ordered, &palette, bg);
             }
             Event::End(TagEnd::Item) if !current_spans.is_empty() => {
                 flush_line(&mut current_spans, &mut blocks);
             }
             Event::TaskListMarker(checked) => {
-                push_task_marker(&mut current_spans, checked, bg);
+                push_task_marker(&mut current_spans, checked, &palette, bg);
             }
             Event::Start(Tag::Paragraph) => {
                 if list_depth == 0 {
@@ -1797,7 +1824,7 @@ fn markdown_to_content_blocks(
                 if in_blockquote && current_spans.is_empty() {
                     let bq_fg = alert_kind
                         .as_ref()
-                        .map_or(BLOCKQUOTE_BORDER_FG, alert_color);
+                        .map_or(palette.blockquote_border_fg, |ak| palette.alert_color(ak));
                     current_spans.push(Span::styled(
                         "▎ ",
                         style_with_bg(Style::default().fg(bq_fg), bg),
@@ -1812,7 +1839,8 @@ fn markdown_to_content_blocks(
                 media_link_alt.push_str(&code);
             }
             Event::Code(code) => {
-                let style = Style::default().fg(INLINE_CODE_FG).bg(INLINE_CODE_BG);
+                let style =
+                    style_with_bg(Style::default().fg(palette.inline_code_fg), inline_code_bg);
                 current_spans.push(Span::styled(format!(" {code} "), style));
             }
             Event::Text(_) if blob_link.is_some() => {}
@@ -1833,10 +1861,8 @@ fn markdown_to_content_blocks(
                         if !segment.is_empty() {
                             let resolved = replace_emoji_shortcodes(segment);
                             if in_blockquote {
-                                let mut style = Style::default().fg(BLOCKQUOTE_FG);
-                                if let Some(b) = bg {
-                                    style = style.bg(b);
-                                }
+                                let mut style =
+                                    style_with_bg(Style::default().fg(palette.blockquote_fg), bg);
                                 if bold {
                                     style = style.add_modifier(Modifier::BOLD);
                                 }
@@ -1846,7 +1872,7 @@ fn markdown_to_content_blocks(
                                 current_spans.push(Span::styled(resolved.to_string(), style));
                             } else {
                                 let mut style = if let Some(level) = heading_level {
-                                    heading_style(level, bg)
+                                    palette.heading_style(level, bg)
                                 } else {
                                     base
                                 };
@@ -1859,12 +1885,12 @@ fn markdown_to_content_blocks(
                                 if strikethrough {
                                     style = style.add_modifier(Modifier::CROSSED_OUT);
                                 }
-                                let mut link_style = Style::default()
-                                    .fg(LINK_FG)
-                                    .add_modifier(Modifier::UNDERLINED);
-                                if let Some(b) = bg {
-                                    link_style = link_style.bg(b);
-                                }
+                                let link_style = style_with_bg(
+                                    Style::default()
+                                        .fg(palette.link_fg)
+                                        .add_modifier(Modifier::UNDERLINED),
+                                    bg,
+                                );
                                 push_spans_with_issue_refs(
                                     &resolved,
                                     style,
@@ -1904,10 +1930,13 @@ fn markdown_to_content_blocks(
                     code_lines.push(t);
                 } else if in_code_block {
                     for code_line in t.as_ref().lines() {
-                        let border_style =
-                            Style::default().fg(CODE_BLOCK_BORDER_FG).bg(CODE_BLOCK_BG);
+                        let border_style = style_with_bg(
+                            Style::default().fg(palette.code_block_border_fg),
+                            code_bg,
+                        );
                         current_spans.push(Span::styled("▎ ", border_style));
-                        let style = Style::default().fg(CODE_BLOCK_FG).bg(CODE_BLOCK_BG);
+                        let style =
+                            style_with_bg(Style::default().fg(palette.code_block_fg), code_bg);
                         current_spans.push(Span::styled(code_line.to_string(), style));
                         flush_line(&mut current_spans, &mut blocks);
                     }
@@ -1915,12 +1944,12 @@ fn markdown_to_content_blocks(
                     media_link_alt.push_str(t.as_ref());
                 } else if in_link {
                     let resolved = replace_emoji_shortcodes(t.as_ref());
-                    let mut style = Style::default()
-                        .fg(LINK_FG)
-                        .add_modifier(Modifier::UNDERLINED);
-                    if let Some(b) = bg {
-                        style = style.bg(b);
-                    }
+                    let style = style_with_bg(
+                        Style::default()
+                            .fg(palette.link_fg)
+                            .add_modifier(Modifier::UNDERLINED),
+                        bg,
+                    );
                     current_spans.push(Span::styled(resolved.to_string(), style));
                 }
             }
@@ -1929,7 +1958,7 @@ fn markdown_to_content_blocks(
                 if in_blockquote {
                     let bq_fg = alert_kind
                         .as_ref()
-                        .map_or(BLOCKQUOTE_BORDER_FG, alert_color);
+                        .map_or(palette.blockquote_border_fg, |ak| palette.alert_color(ak));
                     current_spans.push(Span::styled(
                         "▎ ",
                         style_with_bg(Style::default().fg(bq_fg), bg),
@@ -1939,7 +1968,7 @@ fn markdown_to_content_blocks(
             Event::FootnoteReference(name) => {
                 let style = style_with_bg(
                     Style::default()
-                        .fg(LINK_FG)
+                        .fg(palette.link_fg)
                         .add_modifier(Modifier::UNDERLINED),
                     bg,
                 );
@@ -1947,7 +1976,7 @@ fn markdown_to_content_blocks(
             }
             Event::Start(Tag::FootnoteDefinition(name)) => {
                 add_block_separator_cb(&mut blocks, base);
-                let style = style_with_bg(Style::default().fg(LINK_FG), bg);
+                let style = style_with_bg(Style::default().fg(palette.link_fg), bg);
                 current_spans.push(Span::styled(format!("[{name}]: "), style));
             }
             Event::End(TagEnd::FootnoteDefinition) => {
@@ -1955,7 +1984,7 @@ fn markdown_to_content_blocks(
             }
             Event::Rule => {
                 flush_line(&mut current_spans, &mut blocks);
-                blocks.push(ContentBlock::Text(hr_line(bg)));
+                blocks.push(ContentBlock::Text(hr_line(&palette, bg)));
             }
             Event::Start(Tag::HtmlBlock) => {}
             Event::Html(html) => html_buffer.push_str(&html),
@@ -2990,9 +3019,9 @@ mod tests {
         let md = "> [!NOTE]\n> Content here.";
         let lines = markdown_to_lines(md, Color::Rgb(220, 215, 186), None, None);
         let has_colored_border = lines.iter().any(|l| {
-            l.spans
-                .iter()
-                .any(|s| s.content.contains("▎") && s.style.fg == Some(ALERT_NOTE_FG))
+            l.spans.iter().any(|s| {
+                s.content.contains("▎") && s.style.fg == Some(Palette::dark().alert_note_fg)
+            })
         });
         assert!(
             has_colored_border,
@@ -3633,5 +3662,109 @@ mod tests {
             title.style.add_modifier.contains(Modifier::UNDERLINED),
             "H1 should be underlined"
         );
+    }
+
+    #[test]
+    fn code_blocks_and_mermaid_leave_background_transparent_by_default() {
+        let md = "```rust\nlet x = 1;\n```\n\n```mermaid\ngraph LR\nA --> B\n```";
+        let theme = crate::syntax::default_theme();
+        let options = RenderOptions {
+            syntax_ctx: Some((crate::syntax::syntax_set(), &theme)),
+            ..RenderOptions::default()
+        };
+        let mut renderer = Renderer::default();
+        for line in renderer.layout_lines(md, &options) {
+            for span in &line.spans {
+                assert_eq!(
+                    span.style.bg, None,
+                    "code/mermaid span should inherit transparent bg: {span:?}"
+                );
+            }
+        }
+        for block in renderer.layout_blocks(md, &options) {
+            if let ContentBlock::Text(line) = block {
+                for span in &line.spans {
+                    assert_eq!(
+                        span.style.bg, None,
+                        "code/mermaid block span should inherit transparent bg: {span:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn light_theme_uses_light_palette_across_markdown_elements() {
+        let md = "# Title\n\n[Link](https://example.com) and `code`\n\n> Quote\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```mermaid\ngraph LR\nA --> B\n```";
+        let palette = Palette::light();
+        let mut renderer = Renderer::default();
+        let options = RenderOptions {
+            width: 60,
+            ..RenderOptions::for_theme(ThemeMode::Light)
+        };
+        let lines = renderer.layout_lines(md, &options);
+        assert!(lines.iter().any(|l| {
+            l.spans
+                .iter()
+                .any(|s| s.content.contains("Title") && s.style.fg == Some(palette.heading_h1_fg))
+        }));
+        assert!(lines.iter().any(|l| {
+            l.spans
+                .iter()
+                .any(|s| s.content.contains("Link") && s.style.fg == Some(palette.link_fg))
+        }));
+        assert!(lines.iter().any(|l| {
+            l.spans.iter().any(|s| {
+                s.content.contains("code")
+                    && s.style.fg == Some(palette.inline_code_fg)
+                    && s.style.bg == palette.inline_code_bg
+            })
+        }));
+        assert!(lines.iter().any(|l| {
+            l.spans
+                .iter()
+                .any(|s| s.content.contains("Quote") && s.style.fg == Some(palette.blockquote_fg))
+        }));
+        assert!(lines.iter().any(|l| {
+            is_rendered_table_line(l)
+                && l.spans
+                    .first()
+                    .is_some_and(|s| s.style.fg == Some(palette.table_border_fg))
+        }));
+        assert!(lines.iter().any(|l| {
+            l.spans.iter().any(|s| {
+                s.content.contains('A')
+                    && s.style.fg == Some(palette.code_block_fg)
+                    && s.style.bg.is_none()
+            })
+        }));
+    }
+
+    #[test]
+    fn light_theme_syntax_highlighting_keeps_dark_ink_on_light_surface() {
+        let md = "```rust\nfn main() { let x = 42; }\n```";
+        let theme = crate::syntax::default_light_theme();
+        let options = RenderOptions {
+            bg: Some(Color::Rgb(245, 244, 240)),
+            syntax_ctx: Some((crate::syntax::syntax_set(), &theme)),
+            ..RenderOptions::for_theme(ThemeMode::Light)
+        };
+        let mut renderer = Renderer::default();
+        let lines = renderer.render_lines(md, &options);
+        let fn_span = lines
+            .iter()
+            .flat_map(|l| &l.spans)
+            .find(|s| s.content.contains("fn"))
+            .expect("fn keyword span");
+        match fn_span.style.fg {
+            Some(Color::Rgb(r, g, b)) => {
+                assert!(
+                    !crate::theme::color_is_light(r, g, b),
+                    "light mode syntax color should stay dark ink, got ({r}, {g}, {b})"
+                );
+            }
+            other => panic!("expected RGB foreground, got {other:?}"),
+        }
+        assert_eq!(fn_span.style.bg, Some(Color::Rgb(245, 244, 240)));
     }
 }

@@ -1,15 +1,19 @@
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
-fn mat(args: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mat"))
-        .args(args)
+fn mat_with_env(args: &[&str], input: &str, envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mat"));
+    cmd.args(args)
         .env_remove("NO_COLOR")
+        .env_remove("MAT_THEME")
+        .env_remove("COLORFGBG")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start mat");
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let mut child = cmd.spawn().expect("start mat");
     child
         .stdin
         .take()
@@ -17,6 +21,10 @@ fn mat(args: &[&str], input: &str) -> Output {
         .write_all(input.as_bytes())
         .expect("write input");
     child.wait_with_output().expect("wait for mat")
+}
+
+fn mat(args: &[&str], input: &str) -> Output {
+    mat_with_env(args, input, &[])
 }
 
 #[test]
@@ -130,4 +138,31 @@ fn broken_stdout_pipe_exits_without_diagnostics() {
     let output = child.wait_with_output().expect("wait for mat");
     assert!(output.status.success(), "{:?}", output);
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+}
+
+#[test]
+fn theme_light_and_env_select_light_palette_without_code_block_bg() {
+    let md = "# Heading\n\n```rust\nfn main() {}\n```\n\n```mermaid\ngraph LR\nA --> B\n```\n";
+    let light = mat(&["--color", "always", "--theme", "light"], md);
+    assert!(light.status.success(), "{:?}", light);
+    let light_text = String::from_utf8(light.stdout.clone()).expect("UTF-8");
+    // Light H1 ink (31, 35, 40) and no opaque dark code block background (22, 27, 34).
+    assert!(light_text.contains("38;2;31;35;40"), "{light_text:?}");
+    assert!(!light_text.contains("48;2;22;27;34"), "{light_text:?}");
+
+    let via_env = mat_with_env(&["--color", "always"], md, &[("MAT_THEME", "light")]);
+    assert_eq!(via_env.stdout, light.stdout);
+
+    let via_colorfgbg = mat_with_env(&["--color", "always"], md, &[("COLORFGBG", "0;15")]);
+    assert_eq!(via_colorfgbg.stdout, light.stdout);
+
+    let dark = mat_with_env(
+        &["--color", "always", "--theme", "dark"],
+        md,
+        &[("MAT_THEME", "light")],
+    );
+    assert!(dark.status.success(), "{:?}", dark);
+    let dark_text = String::from_utf8(dark.stdout).expect("UTF-8");
+    assert!(dark_text.contains("38;2;255;255;255"), "{dark_text:?}");
+    assert!(!dark_text.contains("48;2;22;27;34"), "{dark_text:?}");
 }

@@ -1410,6 +1410,7 @@ dependencies = [
  "crossterm",
  "emojis",
  "image",
+ "libc",
  "ma",
  "pulldown-cmark",
  "ratatui",
