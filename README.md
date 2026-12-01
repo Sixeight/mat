@@ -25,6 +25,7 @@ Tables too wide for the screen switch to a vertical layout.
 | `[FILE]` | UTF-8 Markdown file. Omit or use `-` for stdin. |
 | `--width N` | Width in cells. Default: terminal width (max 160), or 80 when redirected. |
 | `--color auto\|always\|never` | `auto` disables color when redirected or `NO_COLOR` is set. |
+| `--theme auto\|dark\|light` | Color palette. `auto` probes the terminal background and falls back to `MAT_THEME` / `COLORFGBG` / `dark`. |
 | `--images auto\|never` | `auto` shows images only when stdout is a terminal. |
 | `--image-loading sync\|async` | `async` prints text before images finish loading. Default: `sync`. |
 | `-v`, `--verbose` | Report image failures on stderr. |
@@ -53,11 +54,12 @@ mat = { path = "../mat", default-features = false }
 ```
 
 ```rust
-use mat::{RenderOptions, Renderer};
+use mat::{RenderOptions, Renderer, ThemeMode};
 
-let theme = mat::syntax::default_theme();
+let theme = mat::syntax::default_theme_for_mode(ThemeMode::Light);
 let options = RenderOptions {
     width: 80,
+    theme: ThemeMode::Light,
     syntax_ctx: Some((mat::syntax::syntax_set(), &theme)),
     ..RenderOptions::default()
 };

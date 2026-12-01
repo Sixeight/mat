@@ -2,6 +2,7 @@
 
 import argparse
 import errno
+import fcntl
 import json
 import os
 import pathlib
@@ -10,6 +11,7 @@ import select
 import struct
 import subprocess
 import tempfile
+import termios
 import threading
 import time
 import zlib
@@ -49,6 +51,7 @@ def run(binary, cwd, args, data=b"", extra=None, merge_stderr=False):
     for key in (
         "TERM", "TERM_PROGRAM", "TMUX", "KITTY_WINDOW_ID",
         "GHOSTTY_RESOURCES_DIR", "ITERM_SESSION_ID", "NO_COLOR",
+        "MAT_THEME", "COLORFGBG",
     ):
         env.pop(key, None)
     env.update(TERM="xterm-kitty", TERM_PROGRAM="kitty")
@@ -82,6 +85,66 @@ def run(binary, cwd, args, data=b"", extra=None, merge_stderr=False):
                 break
         code = proc.wait(timeout=2)
         error = b"" if merge_stderr else proc.stderr.read()
+        return code, bytes(output), error
+    finally:
+        os.close(master)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def run_controlling_pty(binary, cwd, args, data=b"", reply=b""):
+    env = os.environ.copy()
+    for key in (
+        "TERM", "TERM_PROGRAM", "TMUX", "KITTY_WINDOW_ID",
+        "GHOSTTY_RESOURCES_DIR", "ITERM_SESSION_ID", "NO_COLOR",
+        "MAT_THEME", "COLORFGBG",
+    ):
+        env.pop(key, None)
+    env.update(TERM="xterm-256color")
+    master, slave = pty.openpty()
+
+    def attach_ctty():
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+    proc = subprocess.Popen(
+        [binary, *args],
+        stdin=subprocess.PIPE,
+        stdout=slave,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=env,
+        preexec_fn=attach_ctty,
+    )
+    os.close(slave)
+    try:
+        proc.stdin.write(data)
+        proc.stdin.close()
+        output = bytearray()
+        replied = False
+        deadline = time.monotonic() + 15
+        while True:
+            if time.monotonic() > deadline:
+                raise AssertionError("CLI timed out on controlling PTY")
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if ready:
+                try:
+                    block = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        break
+                    raise
+                if not block:
+                    break
+                output.extend(block)
+                if reply and not replied and b"\x1b[?996n" in output:
+                    os.write(master, reply)
+                    replied = True
+            elif proc.poll() is not None:
+                break
+        code = proc.wait(timeout=2)
+        error = proc.stderr.read()
         return code, bytes(output), error
     finally:
         os.close(master)
@@ -257,6 +320,27 @@ def main():
         checks.append("tmux with iTerm uses halfblocks and preserves following text")
 
         checks.extend(check_http_images(binary, root))
+
+        code, out, err = run_controlling_pty(
+            binary,
+            root,
+            ["--images", "never"],
+            b"# Light Title\n\n```mermaid\ngraph LR\nA --> B\n```\n",
+            reply=b"\x1b[?997;2n\x1b[0n",
+        )
+        assert code == 0 and not err
+        assert b"38;2;31;35;40" in out and b"48;2;22;27;34" not in out
+        checks.append("auto theme detects light mode via controlling terminal query")
+
+        code, out, err = run_controlling_pty(
+            binary,
+            root,
+            ["--images", "never"],
+            b"# Unresponsive Title\n",
+            reply=b"",
+        )
+        assert code == 0 and not err and b"38;2;255;255;255" in out
+        checks.append("auto theme falls back cleanly when terminal does not answer query")
 
         print(json.dumps({"passed": len(checks), "checks": checks}))
 

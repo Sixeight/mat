@@ -2,7 +2,7 @@ use crate::render::{MediaKind, html_attr_value, media_from_html_tag};
 use crate::{ContentBlock, wrap_line};
 use pulldown_cmark::{Event, Parser};
 use ratatui::{
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
 };
 
@@ -36,9 +36,19 @@ impl Table {
     pub fn layout(
         &self,
         width: usize,
+        image_height: impl FnMut(&str, usize) -> Option<usize>,
+    ) -> TableLayout {
+        self.layout_with_border_fg(width, crate::TABLE_BORDER_FG, image_height)
+    }
+
+    pub fn layout_with_border_fg(
+        &self,
+        width: usize,
+        border_fg: Color,
         mut image_height: impl FnMut(&str, usize) -> Option<usize>,
     ) -> TableLayout {
         let width = width.max(1);
+        let border_style = Style::default().fg(border_fg);
         let columns = self
             .rows
             .iter()
@@ -84,13 +94,12 @@ impl Table {
                 boundaries[x - 1] = true;
                 column += span;
             }
-            result.lines.push(border(&previous, &boundaries));
+            result
+                .lines
+                .push(border(&previous, &boundaries, border_style));
             let y = result.lines.len();
             for line_index in 0..height {
-                let mut spans = vec![Span::styled(
-                    "│",
-                    Style::default().fg(crate::TABLE_BORDER_FG),
-                )];
+                let mut spans = vec![Span::styled("│", border_style)];
                 let mut used = 1;
                 for (_, cell_width, lines, _) in &cells {
                     let line = lines.get(line_index).cloned().unwrap_or_default();
@@ -98,14 +107,14 @@ impl Table {
                     spans.extend(line.spans);
                     spans.push(Span::styled(
                         format!("{}│", " ".repeat(padding)),
-                        Style::default().fg(crate::TABLE_BORDER_FG),
+                        border_style,
                     ));
                     used += cell_width + 1;
                 }
                 if used < width {
                     spans.push(Span::styled(
                         format!("{}│", " ".repeat(width - used - 1)),
-                        Style::default().fg(crate::TABLE_BORDER_FG),
+                        border_style,
                     ));
                 }
                 result.lines.push(Line::from(spans));
@@ -120,13 +129,15 @@ impl Table {
             previous = boundaries;
         }
         if !self.rows.is_empty() {
-            result.lines.push(border(&previous, &vec![false; width]));
+            result
+                .lines
+                .push(border(&previous, &vec![false; width], border_style));
         }
         result
     }
 }
 
-fn border(above: &[bool], below: &[bool]) -> Line<'static> {
+fn border(above: &[bool], below: &[bool], style: Style) -> Line<'static> {
     let last = above.len() - 1;
     let text: String = (0..above.len())
         .map(|x| match (above[x], below[x], x) {
@@ -142,10 +153,7 @@ fn border(above: &[bool], below: &[bool]) -> Line<'static> {
             _ => '─',
         })
         .collect();
-    Line::from(Span::styled(
-        text,
-        Style::default().fg(crate::TABLE_BORDER_FG),
-    ))
+    Line::from(Span::styled(text, style))
 }
 
 fn cell_layout(

@@ -12,6 +12,8 @@ use syntect::highlighting::{
 };
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 
+use crate::ThemeMode;
+
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 
 pub fn syntax_set() -> &'static SyntaxSet {
@@ -73,42 +75,122 @@ pub fn default_theme() -> Theme {
     }
 }
 
+pub fn default_light_theme() -> Theme {
+    Theme {
+        name: Some("Rui Light".to_string()),
+        author: Some("rui".to_string()),
+        settings: ThemeSettings {
+            foreground: Some(color(36, 41, 47)),
+            background: Some(color(255, 255, 255)),
+            caret: Some(color(36, 41, 47)),
+            line_highlight: Some(color(244, 243, 239)),
+            selection: Some(color(212, 226, 244)),
+            gutter: Some(color(255, 255, 255)),
+            gutter_foreground: Some(color(118, 114, 128)),
+            ..ThemeSettings::default()
+        },
+        scopes: vec![
+            theme_item("comment", color(106, 115, 125), FontStyle::ITALIC),
+            theme_item("string", color(10, 48, 105), FontStyle::empty()),
+            theme_item("constant.numeric", color(149, 56, 0), FontStyle::empty()),
+            theme_item("keyword", color(207, 34, 46), FontStyle::BOLD),
+            theme_item("storage", color(207, 34, 46), FontStyle::BOLD),
+            theme_item("entity.name", color(130, 80, 223), FontStyle::empty()),
+            theme_item("variable", color(36, 41, 47), FontStyle::empty()),
+            theme_item("support.type", color(5, 80, 174), FontStyle::empty()),
+            theme_item("support.class", color(5, 80, 174), FontStyle::empty()),
+            theme_item("meta.path", color(130, 80, 223), FontStyle::empty()),
+        ],
+    }
+}
+
+pub fn default_theme_for_mode(mode: ThemeMode) -> Theme {
+    match mode {
+        ThemeMode::Dark => default_theme(),
+        ThemeMode::Light => default_light_theme(),
+    }
+}
+
 fn load_theme_from_path(path: &str) -> Option<Theme> {
     ThemeSet::get_theme(path).ok()
 }
 
 pub fn resolve_theme(path: Option<&str>) -> Theme {
+    resolve_theme_for_mode(path, ThemeMode::Dark)
+}
+
+pub fn resolve_theme_for_mode(path: Option<&str>, mode: ThemeMode) -> Theme {
     path.and_then(load_theme_from_path)
-        .unwrap_or_else(default_theme)
+        .unwrap_or_else(|| default_theme_for_mode(mode))
 }
 
 pub fn boost_fg(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
-    let max = r.max(g).max(b) as f32;
-    if max < 1.0 {
-        return (140, 140, 140);
+    boost_fg_for_mode(r, g, b, ThemeMode::Dark)
+}
+
+pub fn boost_fg_for_mode(r: u8, g: u8, b: u8, mode: ThemeMode) -> (u8, u8, u8) {
+    match mode {
+        ThemeMode::Dark => {
+            let max = r.max(g).max(b) as f32;
+            if max < 1.0 {
+                return (140, 140, 140);
+            }
+            // Keep syntax colors natural — only lift very dark colors to ensure readability
+            const MIN_BRIGHTNESS: f32 = 200.0;
+            if max >= MIN_BRIGHTNESS {
+                return (r, g, b);
+            }
+            let scale = MIN_BRIGHTNESS / max;
+            (
+                (r as f32 * scale).min(255.0) as u8,
+                (g as f32 * scale).min(255.0) as u8,
+                (b as f32 * scale).min(255.0) as u8,
+            )
+        }
+        ThemeMode::Light => {
+            // Keep dark syntax colors crisp on light surfaces; only darken colors
+            // that would otherwise wash out against light backgrounds.
+            let luma = r as f32 * 0.299 + g as f32 * 0.587 + b as f32 * 0.114;
+            const MAX_LUMA: f32 = 135.0;
+            if luma <= MAX_LUMA {
+                return (r, g, b);
+            }
+            let scale = MAX_LUMA / luma;
+            (
+                (r as f32 * scale) as u8,
+                (g as f32 * scale) as u8,
+                (b as f32 * scale) as u8,
+            )
+        }
     }
-    // Keep syntax colors natural — only lift very dark colors to ensure readability
-    const MIN_BRIGHTNESS: f32 = 200.0;
-    if max >= MIN_BRIGHTNESS {
-        return (r, g, b);
-    }
-    let scale = MIN_BRIGHTNESS / max;
-    (
-        (r as f32 * scale).min(255.0) as u8,
-        (g as f32 * scale).min(255.0) as u8,
-        (b as f32 * scale).min(255.0) as u8,
-    )
 }
 
 pub fn dim_color(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
-    // Slightly desaturate and reduce brightness for context lines
-    let gray = r as f32 * 0.3 + g as f32 * 0.59 + b as f32 * 0.11;
-    let mix = 0.1; // 10% toward gray
-    let factor = 0.95; // very mild brightness reduction
-    let r2 = ((r as f32 * (1.0 - mix) + gray * mix) * factor).min(255.0) as u8;
-    let g2 = ((g as f32 * (1.0 - mix) + gray * mix) * factor).min(255.0) as u8;
-    let b2 = ((b as f32 * (1.0 - mix) + gray * mix) * factor).min(255.0) as u8;
-    (r2, g2, b2)
+    dim_color_for_mode(r, g, b, ThemeMode::Dark)
+}
+
+pub fn dim_color_for_mode(r: u8, g: u8, b: u8, mode: ThemeMode) -> (u8, u8, u8) {
+    match mode {
+        ThemeMode::Dark => {
+            // Slightly desaturate and reduce brightness for context lines
+            let gray = r as f32 * 0.3 + g as f32 * 0.59 + b as f32 * 0.11;
+            let mix = 0.1; // 10% toward gray
+            let factor = 0.95; // very mild brightness reduction
+            let r2 = ((r as f32 * (1.0 - mix) + gray * mix) * factor).min(255.0) as u8;
+            let g2 = ((g as f32 * (1.0 - mix) + gray * mix) * factor).min(255.0) as u8;
+            let b2 = ((b as f32 * (1.0 - mix) + gray * mix) * factor).min(255.0) as u8;
+            (r2, g2, b2)
+        }
+        ThemeMode::Light => {
+            let mix = 0.16;
+            let target = 165.0;
+            (
+                (r as f32 * (1.0 - mix) + target * mix).min(255.0) as u8,
+                (g as f32 * (1.0 - mix) + target * mix).min(255.0) as u8,
+                (b as f32 * (1.0 - mix) + target * mix).min(255.0) as u8,
+            )
+        }
+    }
 }
 
 pub fn highlight_content_inner(
@@ -119,15 +201,37 @@ pub fn highlight_content_inner(
     bg: Option<TerminalColor>,
     dim: bool,
 ) -> Vec<Span<'static>> {
+    highlight_content_for_mode(content, syntax, ss, theme, bg, dim, ThemeMode::Dark)
+}
+
+pub fn highlight_content_for_mode(
+    content: &str,
+    syntax: &SyntaxReference,
+    ss: &SyntaxSet,
+    theme: &Theme,
+    bg: Option<TerminalColor>,
+    dim: bool,
+    mode: ThemeMode,
+) -> Vec<Span<'static>> {
     let mut h = HighlightLines::new(syntax, theme);
     match h.highlight_line(content, ss) {
         Ok(ranges) => ranges
             .into_iter()
             .map(|(style, text)| {
                 let (r, g, b) = if dim {
-                    dim_color(style.foreground.r, style.foreground.g, style.foreground.b)
+                    dim_color_for_mode(
+                        style.foreground.r,
+                        style.foreground.g,
+                        style.foreground.b,
+                        mode,
+                    )
                 } else if bg.is_some() {
-                    boost_fg(style.foreground.r, style.foreground.g, style.foreground.b)
+                    boost_fg_for_mode(
+                        style.foreground.r,
+                        style.foreground.g,
+                        style.foreground.b,
+                        mode,
+                    )
                 } else {
                     (style.foreground.r, style.foreground.g, style.foreground.b)
                 };
@@ -195,5 +299,23 @@ mod tests {
     #[test]
     fn default_theme_has_stable_name() {
         assert_eq!(default_theme().name.as_deref(), Some("Rui Default"));
+        assert_eq!(
+            super::default_light_theme().name.as_deref(),
+            Some("Rui Light")
+        );
+    }
+
+    #[test]
+    fn boost_fg_for_light_mode_keeps_dark_ink_and_darkens_washed_out_colors() {
+        assert_eq!(
+            super::boost_fg_for_mode(36, 41, 47, crate::ThemeMode::Light),
+            (36, 41, 47)
+        );
+        assert_eq!(
+            super::boost_fg_for_mode(207, 34, 46, crate::ThemeMode::Light),
+            (207, 34, 46)
+        );
+        let (r, g, b) = super::boost_fg_for_mode(230, 230, 230, crate::ThemeMode::Light);
+        assert!(r < 150 && g < 150 && b < 150);
     }
 }
