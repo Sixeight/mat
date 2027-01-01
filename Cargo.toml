@@ -20,15 +20,15 @@ name = "cli"
 required-features = ["cli"]
 
 [dependencies]
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = "0.30"
+crossterm = "0.29"
 syntect = "5"
 two-face = "0.5.1"
 pulldown-cmark = "0.12"
 unicode-width = "0.2"
 emojis = "0.6"
 ma = { git = "https://github.com/Sixeight/ma" }
-ratatui-image = "4"
+ratatui-image = { version = "12", default-features = false, features = ["image-defaults", "crossterm"] }
 image = "0.25"
 resvg = { version = "0.48.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 base64 = "0.22"

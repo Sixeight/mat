@@ -115,9 +115,12 @@ impl LoadedImage {
         }
         if picker.protocol_type() == ProtocolType::Kitty {
             // The full slot keeps scrolling from changing the image's scale.
-            let Some((placement, id, transmit)) =
-                self.kitty_placement(picker.font_size(), full_slot, kitty::in_tmux())
-            else {
+            let font_size = picker.font_size();
+            let Some((placement, id, transmit)) = self.kitty_placement(
+                (font_size.width, font_size.height),
+                full_slot,
+                kitty::in_tmux(),
+            ) else {
                 return false;
             };
             let visible = Rect::new(
@@ -303,7 +306,8 @@ mod loaded_image_tests {
         visible_height: u16,
         first_row: u16,
     ) -> (bool, ratatui::buffer::Buffer) {
-        let mut picker = Picker::from_fontsize(FONT);
+        #[allow(deprecated)]
+        let mut picker = Picker::from_fontsize(FONT.into());
         picker.set_protocol_type(protocol);
         let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
         let mut drawn = false;
@@ -355,7 +359,15 @@ mod loaded_image_tests {
 
     #[test]
     fn other_protocols_keep_rendering_inside_the_visible_height() {
-        let mut loaded = loaded();
+        let striped =
+            image::DynamicImage::ImageRgba8(image::ImageBuffer::from_fn(64, 64, |_, y| {
+                if (y / 16).is_multiple_of(2) {
+                    image::Rgba([255, 255, 255, 255])
+                } else {
+                    image::Rgba([0, 0, 0, 255])
+                }
+            }));
+        let mut loaded = LoadedImage::new(striped);
         let (drawn, buffer) = render(&mut loaded, ProtocolType::Halfblocks, 2, 1);
         assert!(drawn);
         assert!(loaded.has_protocol());
@@ -515,7 +527,8 @@ mod loaded_image_tests {
 
     #[test]
     fn going_off_screen_keeps_the_protocol_of_the_renderers_that_redraw_it() {
-        let picker = Picker::from_fontsize(FONT);
+        #[allow(deprecated)]
+        let picker = Picker::from_fontsize(FONT.into());
         let mut loaded = loaded();
         let _ = loaded.protocol_mut(&picker);
 
